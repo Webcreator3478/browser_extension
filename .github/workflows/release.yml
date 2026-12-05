@@ -1,0 +1,122 @@
+# yaml-language-server: $schema=https://www.schemastore.org/github-workflow.json
+name: Release
+
+on:
+  # Push a tag such as v3.6.0 to build the extension and publish a GitHub release.
+  push:
+    tags:
+      - "v*"
+  # Or start it by hand (Actions -> Release -> Run workflow) and type the tag number.
+  # The tag is created on the selected branch if it does not exist yet.
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: "Release tag, e.g. v3.6.0 (must match the version in src/manifest.json)"
+        required: true
+        type: string
+      prerelease:
+        description: "Mark as pre-release"
+        required: false
+        default: false
+        type: boolean
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: false
+
+jobs:
+  release:
+    name: Build and release
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+
+    steps:
+      - name: Checkout repo
+        uses: actions/checkout@v7.0.1
+
+      - name: Set up Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: 22
+
+      - name: Install pnpm
+        run: npm install --global pnpm@10
+
+      - name: Install dependencies
+        run: pnpm install --frozen-lockfile --ignore-scripts
+
+      - name: Build popup, options and message pages
+        run: pnpm run html
+
+      - name: Validate build and tag
+        env:
+          INPUT_TAG: ${{ inputs.tag }}
+        run: |
+          set -euo pipefail
+          jq -e '.manifest_version == 3' src/manifest.json
+          jq -e '.background.service_worker' src/manifest.json
+          jq -e '(.permissions // []) | (index("webRequestBlocking") | not)' src/manifest.json
+          for page in popup options messages; do
+            test -s "src/pages/$page/build/bundle.js"
+          done
+
+          if [ "$GITHUB_REF_TYPE" = "tag" ]; then
+            TAG="$GITHUB_REF_NAME"
+          else
+            TAG="$INPUT_TAG"
+          fi
+          if ! [[ "$TAG" =~ ^v[0-9]+\.[0-9]+\.[0-9]+([-.][0-9A-Za-z.]+)?$ ]]; then
+            echo "::error::Invalid tag '$TAG'. Use a tag like v3.6.0"
+            exit 1
+          fi
+
+          VERSION="$(jq -r .version src/manifest.json)"
+          if [ "${TAG#v}" != "$VERSION" ]; then
+            echo "::error::Tag $TAG does not match the manifest version $VERSION. Bump src/manifest.json first."
+            exit 1
+          fi
+
+          echo "TAG=$TAG" >> "$GITHUB_ENV"
+          echo "VERSION=$VERSION" >> "$GITHUB_ENV"
+
+      - name: Package extension
+        run: |
+          set -euo pipefail
+          mkdir -p dist
+          (cd src && zip -r -q "../dist/libredirect-${VERSION}-chromium.zip" . \
+            -x "pages/*_src/*" "pages/components/*" "pages/icons/*" "*.map" "updates/*")
+          (cd dist && sha256sum ./*.zip > SHA256SUMS.txt)
+          cat dist/SHA256SUMS.txt
+
+      - name: Upload build artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: libredirect-${{ env.VERSION }}-chromium
+          path: dist/*
+          if-no-files-found: error
+
+      - name: Create GitHub release
+        env:
+          GH_TOKEN: ${{ github.token }}
+          PRERELEASE: ${{ inputs.prerelease }}
+        run: |
+          set -euo pipefail
+          if gh release view "$TAG" > /dev/null 2>&1; then
+            echo "Release $TAG already exists, replacing its assets"
+            gh release upload "$TAG" dist/*.zip dist/SHA256SUMS.txt --clobber
+            exit 0
+          fi
+
+          args=(--title "LibRedirect ${VERSION}" --generate-notes)
+          if [ "$GITHUB_REF_TYPE" = "tag" ]; then
+            args+=(--verify-tag)
+          else
+            # manual run: create the tag on the commit that was built
+            args+=(--target "$GITHUB_SHA")
+          fi
+          if [ "${PRERELEASE:-false}" = "true" ]; then
+            args+=(--prerelease)
+          fi
+
+          gh release create "$TAG" dist/*.zip dist/SHA256SUMS.txt "${args[@]}"
