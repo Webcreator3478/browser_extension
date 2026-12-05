@@ -1,0 +1,82 @@
+# yaml-language-server: $schema=https://www.schemastore.org/github-workflow.json
+name: Build
+
+# Compiles the extension on every pull request and push to master. The job shows up as a
+# status check on pull requests, and the resulting test build is attached to the run as an
+# artifact. (Releases are done by release.yml.)
+on:
+  pull_request:
+  push:
+    branches:
+      - master
+  workflow_dispatch:
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    name: Compile and test build
+    runs-on: ubuntu-latest
+
+    steps:
+      - name: Checkout repo
+        uses: actions/checkout@v7.0.1
+
+      - name: Set up Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: 22
+
+      - name: Install pnpm
+        run: npm install --global pnpm@10
+
+      - name: Install dependencies
+        run: pnpm install --frozen-lockfile --ignore-scripts
+
+      - name: Check JavaScript syntax
+        run: |
+          set -euo pipefail
+          for file in \
+            src/pages/background/background.js \
+            src/pages/background/sw-shim.js \
+            src/pages/offscreen/offscreen.js \
+            src/assets/javascripts/utils.js \
+            src/assets/javascripts/services.js; do
+            node --check "$file"
+          done
+
+      - name: Compile popup, options and message pages
+        run: pnpm run html
+
+      - name: Validate manifest and build output
+        run: |
+          set -euo pipefail
+          jq -e '.manifest_version == 3' src/manifest.json
+          jq -e '.background.service_worker' src/manifest.json
+          jq -e '(.permissions // []) | (index("webRequestBlocking") | not)' src/manifest.json
+          jq -e '.' src/config.json > /dev/null
+          for page in popup options messages; do
+            test -s "src/pages/$page/build/bundle.js"
+          done
+          echo "VERSION=$(jq -r .version src/manifest.json)" >> "$GITHUB_ENV"
+          echo "SHORT_SHA=${GITHUB_SHA::7}" >> "$GITHUB_ENV"
+
+      - name: Package test build
+        run: |
+          set -euo pipefail
+          mkdir -p dist
+          (cd src && zip -r -q "../dist/libredirect-${VERSION}-${SHORT_SHA}-chromium.zip" . \
+            -x "pages/*_src/*" "pages/components/*" "pages/icons/*" "*.map" "updates/*")
+
+      - name: Upload test build
+        uses: actions/upload-artifact@v4
+        with:
+          name: libredirect-${{ env.VERSION }}-${{ env.SHORT_SHA }}-chromium
+          path: dist/*.zip
+          if-no-files-found: error
+          retention-days: 14
